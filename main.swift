@@ -494,17 +494,7 @@ func fixSelection(layouts allLayouts: [Layout]) {
     }
     if let (_, selected) = axSelection {
         trace("выделение (AX): «\(selected)»")
-        let direction = guessDirection(selected, layouts: layouts)
-            ?? directionFromCurrentLayout(layouts)
-        guard let (from, to) = direction else { toggleKeyboardLayout(layouts); return }
-        let fixed = convert(selected, from: from, to: to)
-        guard fixed != selected else { toggleKeyboardLayout(layouts); return }
-        replaceSelection(with: fixed)
-        if shouldSwitchLayout(before: selected, after: fixed, layouts: layouts) {
-            switchInputSource(to: to)
-        }
-        learnFromManualFix(before: selected, after: fixed, from: from, to: to)
-        announce(before: selected, after: fixed, auto: false)
+        fixSelectedText(selected, layouts: layouts)
         return
     }
 
@@ -537,6 +527,28 @@ func fixSelection(layouts allLayouts: [Layout]) {
                            separator: last.separator)
             return
         }
+        // Слежение пусто: человек щёлкнул мышью или прошёлся стрелками, и память о слове
+        // стёрлась — а слово слева от курсора на экране осталось. Раньше хоткей здесь лишь
+        // дёргал раскладку, и это выглядело как «ничего не происходит». Выделяем слово сами
+        // (⌥⇧←) и читаем выделение, как читали бы явное.
+        postKey(keyLeft, flags: [.maskAlternate, .maskShift])
+        usleep(60_000)
+        if let (_, selected) = selectionViaAX(),
+           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            trace("слово слева (AX): «\(selected)»")
+            fixSelectedText(selected, layouts: layouts)
+            return
+        }
+        let snapshot = savePasteboard()
+        if let selected = copyRealSelection(),
+           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            trace("слово слева (⌘C): «\(selected)»")
+            fixSelectedText(selected, layouts: layouts)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { restorePasteboard(snapshot) }
+            return
+        }
+        restorePasteboard(snapshot)
+        postKey(keyRight, flags: [])   // снять выделение, вернуть курсор на место
         toggleKeyboardLayout(layouts)
         return
     }
@@ -569,6 +581,21 @@ func fixSelection(layouts allLayouts: [Layout]) {
     }
     announce(before: grabbed, after: repaired, auto: false)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { restorePasteboard(snapshot2) }
+}
+
+/// Чинит выделенный на экране текст: перебивает, заменяет выделение, переключает раскладку,
+/// учится и пишет в журнал. Выделение могло быть и человека, и наше собственное (⌥⇧←).
+private func fixSelectedText(_ selected: String, layouts: [Layout]) {
+    let direction = guessDirection(selected, layouts: layouts) ?? directionFromCurrentLayout(layouts)
+    guard let (from, to) = direction else { toggleKeyboardLayout(layouts); return }
+    let fixed = convert(selected, from: from, to: to)
+    guard fixed != selected else { toggleKeyboardLayout(layouts); return }
+    replaceSelection(with: fixed)
+    if shouldSwitchLayout(before: selected, after: fixed, layouts: layouts) {
+        switchInputSource(to: to)
+    }
+    learnFromManualFix(before: selected, after: fixed, from: from, to: to)
+    announce(before: selected, after: fixed, auto: false)
 }
 
 /// Единая точка перебивки: чинит текст, печатает результат, переключает раскладку.
