@@ -238,6 +238,15 @@ func typeText(_ text: String) {
     }
 }
 
+/// Служебные нажатия хоткея: ⌘C, ⌘⇧←, ⌥⇧←, →. Это не печать, а щупы — им нельзя проходить
+/// через наш собственный перехват, и дело не в чистоплотности.
+///
+/// Во-первых, перехват видел наш ⌘C как «аккорд с ⌘» и стирал отслеженное слово — ровно то,
+/// что хоткей собирался перебить вторым нажатием. Во-вторых, пока обработчик хоткея ждёт
+/// ответа (буфер обмена, выделение), главный поток стоит, а на нём сидит и перехват: наши же
+/// нажатия вставали в очередь за нами самими и до приложения не доходили, пока система не
+/// снимала тап по таймауту. Поэтому отправляем их в точку ниже сессионного перехвата —
+/// приложение получает их как обычно, а мы их не видим и не ждём.
 func postKey(_ code: CGKeyCode, flags: CGEventFlags) {
     // .hidSystemState, а не .combinedSessionState: событие строится независимо от того,
     // какие модификаторы сейчас физически зажаты. Иначе ⌥ от хоткея подмешивается в ⌘C.
@@ -245,7 +254,8 @@ func postKey(_ code: CGKeyCode, flags: CGEventFlags) {
     for isDown in [true, false] {
         let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: isDown)
         event?.flags = flags
-        event?.post(tap: .cghidEventTap)
+        event?.setIntegerValueField(.eventSourceUserData, value: selfMarker)
+        event?.post(tap: .cgAnnotatedSessionEventTap)
     }
 }
 
@@ -532,13 +542,22 @@ func fixSelection(layouts allLayouts: [Layout]) {
         // дёргал раскладку, и это выглядело как «ничего не происходит». Выделяем слово сами
         // (⌥⇧←) и читаем выделение, как читали бы явное.
         postKey(keyLeft, flags: [.maskAlternate, .maskShift])
-        usleep(60_000)
-        if let (_, selected) = selectionViaAX(),
-           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // Выделению надо дойти до приложения: сразу после нажатия его ещё нет.
+        var grabbed: String?
+        for _ in 0..<3 {
+            usleep(80_000)
+            if let (_, selected) = selectionViaAX(),
+               !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                grabbed = selected
+                break
+            }
+        }
+        if let selected = grabbed {
             trace("слово слева (AX): «\(selected)»")
             fixSelectedText(selected, layouts: layouts)
             return
         }
+        trace("слово слева: AX выделения не отдал")
         let snapshot = savePasteboard()
         if let selected = copyRealSelection(),
            !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -547,6 +566,7 @@ func fixSelection(layouts allLayouts: [Layout]) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { restorePasteboard(snapshot) }
             return
         }
+        trace("слово слева: и ⌘C ничего не дал — возвращаю курсор")
         restorePasteboard(snapshot)
         postKey(keyRight, flags: [])   // снять выделение, вернуть курсор на место
         toggleKeyboardLayout(layouts)
