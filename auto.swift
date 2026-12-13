@@ -12,6 +12,13 @@ private var autoLayouts: [Layout] = []
 var buffer = ""
 private var lastFix: (typed: String, fixed: String)?
 
+/// Отмена автоматической починки: хоткей вернул ровно то, что автомат только что заменил.
+func isUndoOfAutoFix(before: String, after: String) -> Bool {
+    guard let last = lastFix else { return false }
+    return last.fixed.lowercased() == before.lowercased()
+        && last.typed.lowercased() == after.lowercased()
+}
+
 /// Последнее законченное слово и разделитель, которым его закончили, — ровно то, что сейчас
 /// стоит на экране слева от курсора.
 ///

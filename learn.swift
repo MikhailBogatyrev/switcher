@@ -50,9 +50,11 @@ final class LearnedWords {
     }
 
     /// Разбивает исправленный текст на слова и запоминает те, которых словарь не знает.
-    func learn(_ text: String, language: String) {
+    /// `force` — запомнить даже то, что словарь и так считает словом: так урок перевешивает
+    /// ветку опечаток, которая иначе перебила бы слово снова.
+    func learn(_ text: String, language: String, force: Bool = false) {
         var added = false
-        for word in wordsIn(text) where !isRealWord(word, language: language) {
+        for word in wordsIn(text) where force || !isRealWord(word, language: language) {
             lock.lock()
             words[language, default: []].insert(word.lowercased())
             lock.unlock()
@@ -106,6 +108,29 @@ final class LearnedWords {
 /// Последняя ручная перебивка. По ней отличаем настоящую отмену от повторного нажатия.
 private var lastManualFix: (before: String, after: String)?
 
+/// Сколько раз человек отменял одну и ту же автоматическую починку. Хранится на диске:
+/// отмены редки, и две из них вполне могут прийтись на разные запуски.
+final class UndoTally {
+    static let shared = UndoTally()
+    private var counts: [String: Int]
+    private let url = dataDirectory().appendingPathComponent("undo-tally.json")
+
+    private init() {
+        counts = (try? JSONDecoder().decode([String: Int].self, from: Data(contentsOf: url))) ?? [:]
+    }
+
+    /// Возвращает, который это раз.
+    func bump(_ word: String, language: String) -> Int {
+        let key = language + ":" + word.lowercased()
+        counts[key, default: 0] += 1
+        if let data = try? JSONEncoder().encode(counts) { try? data.write(to: url, options: .atomic) }
+        return counts[key] ?? 1
+    }
+}
+
+/// После скольких отмен одной и той же автопочинки слово считается выученным.
+let undoLessonThreshold = 2
+
 func learnFromManualFix(before: String, after: String, from: Layout, to: Layout) {
     guard let sourceLanguage = dictionaryLanguage(for: from),
           let targetLanguage = dictionaryLanguage(for: to) else { return }
@@ -117,6 +142,20 @@ func learnFromManualFix(before: String, after: String, from: Layout, to: Layout)
     if let last = lastManualFix, last.after == before, last.before == after {
         LearnedWords.shared.forget(before, language: sourceLanguage)
         lastManualFix = nil
+        return
+    }
+
+    // Отмена автоматической починки: «шт» -> «in» -> хоткеем обратно в «шт». Один раз —
+    // случайность или разовое решение, и словарь трогать нельзя. Но второй раз на том же
+    // слове — это уже настойчивость: человек говорит, что «шт» слово, а «in» здесь не к
+    // месту. Запоминаем слово за языком набора, и автомат его больше не перебивает.
+    if isUndoOfAutoFix(before: before, after: after) {
+        let times = UndoTally.shared.bump(after, language: targetLanguage)
+        trace("отмена автопочинки «\(before)» -> «\(after)», раз: \(times)")
+        if times >= undoLessonThreshold {
+            LearnedWords.shared.learn(after, language: targetLanguage, force: true)
+        }
+        lastManualFix = (before, after)
         return
     }
 
