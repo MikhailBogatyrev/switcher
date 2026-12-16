@@ -62,6 +62,12 @@ private let resetKeys: Set<Int64> = [123, 124, 125, 126, 36, 76, 48, 53, 115, 11
 /// на них, мы бы не починили ни «свою», ни «люблю», ни «объём».
 func isWordCharacter(_ character: Character, layouts: [Layout]) -> Bool {
     if character.isLetter { return true }
+    // Цифра одинакова в любой раскладке, но слово она не заканчивает: «info@1door.cc»,
+    // «michaelb2», «wh30». Раньше она была ни буквой, ни разделителем — и перехват на ней
+    // молча обнулял слово, так что адрес с цифрой распадался на две половины, и ни одна не
+    // была похожа на адрес. Словарь слово с цифрой всё равно не судит; его чинит только
+    // правило адреса, а остальное — хоткей.
+    if character.isNumber { return true }
     for source in layouts {
         guard let key = source.charToKey[character] else { continue }
         for target in layouts where target.id != source.id {
@@ -275,7 +281,7 @@ func looksLikeAddress(_ text: String) -> Bool {
     let patterns = [
         "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$",          // почта
         "^(https?://|www\\.)[A-Za-z0-9./?&=_%+-]+$",                  // ссылка
-        "^[A-Za-z0-9-]+\\.(com|ru|org|net|io|dev|app|me|cc)$",        // домен
+        "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.(com|ru|org|net|io|dev|app|me|cc|au|uk|us|co|ai)$", // домен
     ]
     return patterns.contains { pattern in
         text.range(of: pattern, options: .regularExpression) != nil
@@ -344,7 +350,12 @@ func evaluate(word: String, layouts: [Layout], allowLookup: Bool = true) -> Verd
     // Слово, начатое апострофом, — это хвост сокращения, а голова («we», «you», «does») уже
     // стоит на экране и в буфер не попала. Судить по хвосту нельзя: «'ve» в кириллице читается
     // как «эму» — настоящее русское слово, — и «We've» на глазах превращается в «Weэму».
-    guard word.first != "'", word.first != "\u{2019}" else { return .leave }
+    //
+    // Но не любой апостроф: русское слово на «э», набранное латиницей, тоже начинается с «'»
+    // («'aatrn» — «эффект», «'nj» — «это»). Защита — только когда дальше идёт хвост
+    // сокращения; остальное судим как обычно.
+    if word.first == "'" || word.first == "\u{2019}",
+       contractionTails.contains(String(word.dropFirst()).lowercased()) { return .leave }
     guard let (from, to) = guessDirection(word, layouts: layouts),
           let sourceLanguage = dictionaryLanguage(for: from),
           let targetLanguage = dictionaryLanguage(for: to),
