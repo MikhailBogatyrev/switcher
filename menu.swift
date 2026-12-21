@@ -48,6 +48,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         secureInputWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.checkSecureInput()
+            // Словари могли поправить руками — в меню есть «Открыть…».
+            LearnedWords.shared.reloadIfChanged()
+            ManualReplacements.shared.reloadIfChanged()
         }
     }
 
@@ -73,6 +76,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             secureInputOn = now
             applyIcon()
             refresh()
+            DecisionLog.note(now
+                ? "защищённый ввод включён: \(SecureInput.holderName() ?? "неизвестно кто") — клавиши не доходят"
+                : "защищённый ввод выключен")
         }
         guard now else {
             secureInputSince = nil
@@ -223,12 +229,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
-        let learned = LearnedWords.shared.count
-        if learned > 0 {
-            menu.addItem(info("Выучено слов: \(learned)"))
-            menu.addItem(plain("Забыть выученные слова", #selector(forgetLearned)))
-            menu.addItem(.separator())
-        }
+        // Словари — то, чему программа научилась у человека. Файлы простые, их можно править
+        // руками; программа перечитывает их сама, когда замечает чужую правку.
+        let dictionaries = NSMenu()
+        dictionaries.addItem(info("Правил перебивки: \(ManualReplacements.shared.count)"))
+        dictionaries.addItem(plain("Открыть словарь перебивок…", #selector(openReplacements)))
+        dictionaries.addItem(.separator())
+        dictionaries.addItem(info("Выучено слов: \(LearnedWords.shared.count)"))
+        dictionaries.addItem(plain("Открыть выученные слова…", #selector(openLearned)))
+        dictionaries.addItem(plain("Забыть выученные слова", #selector(forgetLearned)))
+        dictionaries.addItem(.separator())
+        dictionaries.addItem(plain("Открыть журнал отказов…", #selector(openDecisions)))
+        menu.addItem(submenu("Словари", dictionaries))
+        menu.addItem(.separator())
 
         menu.addItem(plain("Настройки Универсального доступа…", #selector(openAccessibility)))
         let quit = plain("Выйти", #selector(quit))
@@ -332,6 +345,28 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func clearLog() {
         ConversionLog.shared.clear()
         history.removeAll()
+    }
+
+    /// Открывает файл в редакторе по умолчанию; пустой файл создаёт, чтобы было что открыть.
+    private func openInEditor(_ url: URL, template: String) {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? template.write(to: url, atomically: true, encoding: .utf8)
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func openReplacements() {
+        openInEditor(dataDirectory().appendingPathComponent("replacements.json"),
+                     template: "{\n  \"ru\": {},\n  \"en\": {}\n}\n")
+    }
+
+    @objc private func openLearned() {
+        openInEditor(dataDirectory().appendingPathComponent("learned.json"),
+                     template: "{\n  \"ru\": [],\n  \"en\": []\n}\n")
+    }
+
+    @objc private func openDecisions() {
+        openInEditor(DecisionLog.url, template: "")
     }
 
     @objc private func forgetLearned() {

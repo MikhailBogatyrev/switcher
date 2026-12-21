@@ -132,6 +132,46 @@ private func playFixSound() {
     }
 }
 
+// MARK: - Журнал решений
+//
+// Журнал починок пишет только удачи, и каждый промах автомата разбирался археологией: по
+// скриншоту, по времени, по догадкам. Здесь — другая половина: отказы с причиной и события
+// слепоты (снятый тап, защищённый ввод). Не всё подряд: слово языка набора, чья перебивка —
+// не слово, это обычный набор, и его не пишем — иначе вышел бы дневник всего напечатанного.
+// Пишем то, где автомат колебался или был слеп: там и живут промахи.
+enum DecisionLog {
+    static let url = dataDirectory().appendingPathComponent("decisions.log")
+    private static let queue = DispatchQueue(label: "switcher.decisions", qos: .utility)
+    private static let stamp = ISO8601DateFormatter()
+    private static var writes = 0
+    private static let keepLines = 1000
+
+    static func note(_ line: String) {
+        let text = "\(stamp.string(from: Date()))  \(line)\n"
+        queue.async {
+            if writes == 0 { trim() }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                handle.seekToEndOfFile()
+                handle.write(Data(text.utf8))
+                try? handle.close()
+            } else {
+                try? text.write(to: url, atomically: true, encoding: .utf8)
+            }
+            writes += 1
+            if writes % 200 == 0 { trim() }
+        }
+    }
+
+    /// Держим последнюю тысячу строк: журнал — для разбора, а не архив.
+    private static func trim() {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        guard lines.count > keepLines else { return }
+        let kept = lines.suffix(keepLines).joined(separator: "\n") + "\n"
+        try? kept.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
 /// Защищённый ввод завис в фоне: его держит приложение, которого нет впереди, а человек
 /// печатает в другом — и программа для него молчит. Это не «включены ли уведомления»,
 /// а сообщение о том, что программа выключена снаружи, поэтому настройку не спрашиваем:

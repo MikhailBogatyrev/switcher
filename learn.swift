@@ -17,13 +17,27 @@ final class LearnedWords {
     private let lock = NSLock()
     private let url: URL
 
+    private var loadedStamp: Date?
+
     private init() {
         url = dataDirectory().appendingPathComponent("learned.json")
+        load()
+    }
 
+    private func load() {
         if let data = try? Data(contentsOf: url),
            let stored = try? JSONDecoder().decode([String: [String]].self, from: data) {
             words = stored.mapValues(Set.init)
         }
+        loadedStamp = fileStamp(url)
+    }
+
+    /// Файл правили руками (в меню есть «Открыть…») — перечитываем. Своя запись отмечает
+    /// метку сама, так что перечитываем только чужие изменения.
+    func reloadIfChanged() {
+        guard fileStamp(url) != loadedStamp else { return }
+        lock.lock(); defer { lock.unlock() }
+        load()
     }
 
     func contains(_ word: String, language: String) -> Bool {
@@ -101,8 +115,11 @@ final class LearnedWords {
         lock.lock()
         let plain = words.mapValues { Array($0).sorted() }
         lock.unlock()
-        guard let data = try? JSONEncoder().encode(plain) else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(plain) else { return }
         try? data.write(to: url, options: .atomic)
+        loadedStamp = fileStamp(url)
     }
 }
 
@@ -143,48 +160,102 @@ let undoLessonThreshold = 2
 /// рядом для глаз. Отмена правила хоткеем его стирает.
 final class ManualReplacements {
     static let shared = ManualReplacements()
-    private struct Entry: Codable { var to: String; var count: Int }
-    private var entries: [String: Entry]
+
+    /// Правила: язык набора -> (слово в нижнем регистре -> что печатать). Это и есть файл
+    /// `replacements.json`, его можно править руками: {"ru": {"цр30": "wh30"}, "en": {}}.
+    private var rules: [String: [String: String]] = [:]
+    /// Счётчики ещё не ставших правилами перебивок — отдельно, чтобы не мешались под рукой.
+    private var pending: [String: Int] = [:]
     private let lock = NSLock()
     private let url = dataDirectory().appendingPathComponent("replacements.json")
+    private let pendingURL = dataDirectory().appendingPathComponent("replacements-pending.json")
+    private var loadedStamp: Date?
 
-    private init() {
-        entries = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+    private init() { load() }
+
+    private func load() {
+        rules = [:]
+        if let data = try? Data(contentsOf: url),
+           let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (key, value) in raw {
+                if let table = value as? [String: Any] {
+                    // Новый формат: язык -> слово -> результат.
+                    if let plain = value as? [String: String] {
+                        rules[key] = Dictionary(uniqueKeysWithValues: plain.map { ($0.key.lowercased(), $0.value) })
+                    } else if key.contains(":"), let to = table["to"] as? String {
+                        // Старый плоский формат «ru:цр30» -> {to, count}: переносим.
+                        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+                        let count = table["count"] as? Int ?? 0
+                        if parts.count == 2, count >= replacementRuleThreshold {
+                            rules[parts[0], default: [:]][parts[1].lowercased()] = to
+                        } else if parts.count == 2 {
+                            pending[key] = count
+                        }
+                    }
+                }
+            }
+        }
+        if let data = try? Data(contentsOf: pendingURL),
+           let stored = try? JSONDecoder().decode([String: Int].self, from: data) {
+            pending.merge(stored) { current, _ in current }
+        }
+        loadedStamp = fileStamp(url)
     }
 
-    private func key(_ word: String, _ language: String) -> String { language + ":" + word.lowercased() }
+    func reloadIfChanged() {
+        guard fileStamp(url) != loadedStamp else { return }
+        lock.lock(); defer { lock.unlock() }
+        load()
+    }
 
-    /// Возвращает, который это раз.
+    /// Что печатать вместо слова, если на него есть правило.
+    func replacement(for word: String, language: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return rules[language]?[word.lowercased()]
+    }
+
+    /// Возвращает, который это раз; на втором пара становится правилом.
     func record(typed: String, fixed: String, language: String) -> Int {
         lock.lock(); defer { lock.unlock() }
-        let k = key(typed, language)
-        var entry = entries[k] ?? Entry(to: fixed, count: 0)
-        entry.count += 1
-        entry.to = fixed
-        entries[k] = entry
+        let word = typed.lowercased()
+        if rules[language]?[word] != nil { return replacementRuleThreshold }
+        let key = language + ":" + word
+        let count = (pending[key] ?? 0) + 1
+        if count >= replacementRuleThreshold {
+            pending.removeValue(forKey: key)
+            rules[language, default: [:]][word] = fixed
+        } else {
+            pending[key] = count
+        }
         save()
-        return entry.count
-    }
-
-    func shouldConvert(_ word: String, language: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return (entries[key(word, language)]?.count ?? 0) >= replacementRuleThreshold
+        return count
     }
 
     func forget(typed: String, language: String) {
         lock.lock(); defer { lock.unlock() }
-        guard entries.removeValue(forKey: key(typed, language)) != nil else { return }
-        save()
+        let word = typed.lowercased()
+        let hadRule = rules[language]?.removeValue(forKey: word) != nil
+        let hadPending = pending.removeValue(forKey: language + ":" + word) != nil
+        if hadRule || hadPending { save() }
     }
 
     var count: Int {
         lock.lock(); defer { lock.unlock() }
-        return entries.values.filter { $0.count >= replacementRuleThreshold }.count
+        return rules.values.reduce(0) { $0 + $1.count }
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(entries) { try? data.write(to: url, options: .atomic) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(rules) { try? data.write(to: url, options: .atomic) }
+        if let data = try? encoder.encode(pending) { try? data.write(to: pendingURL, options: .atomic) }
+        loadedStamp = fileStamp(url)
     }
+}
+
+/// Дата изменения файла — чтобы заметить правку руками.
+func fileStamp(_ url: URL) -> Date? {
+    (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
 }
 
 /// После скольких одинаковых ручных перебивок пара становится правилом.

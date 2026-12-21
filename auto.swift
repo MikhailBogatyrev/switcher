@@ -323,30 +323,46 @@ enum Verdict {
 /// то есть формально часть слова; без этой проверки одинокая запятая перед пробелом
 /// превратилась бы в букву.
 private func shortWordVerdict(word: String, fixed: String,
-                              source: String, target: String, to: Layout) -> Verdict {
-    guard word.allSatisfy({ $0.isLetter }), fixed.allSatisfy({ $0.isLetter }) else { return .leave }
+                              source: String, target: String, to: Layout) -> (Verdict, String?) {
+    guard word.allSatisfy({ $0.isLetter }), fixed.allSatisfy({ $0.isLetter }) else { return (.leave, nil) }
 
     // Выученное идёт первым: это решение человека, а не наша догадка, и оно весомее любого
     // правила ниже. Иначе урок «ФШ -> AI» не применился бы никогда — запрет на аббревиатуры
     // отвечал бы раньше, чем мы вспомним, что этому нас уже научили.
-    if LearnedWords.shared.contains(word, language: source) { return .leave }
-    if LearnedWords.shared.contains(fixed, language: target) { return .fix(fixed, to) }
+    if LearnedWords.shared.contains(word, language: source) { return (.leave, "выучено как слово языка набора") }
+    if LearnedWords.shared.contains(fixed, language: target) { return (.fix(fixed, to), nil) }
 
     // «TT» -> «ЕЕ»: в списке исключений живут служебные слова, и пишут их строчными. Строка
     // с прописной не в начале — это аббревиатура (TT, AI, UX, PR), и ею список не распоряжается.
-    guard !looksLikeAbbreviation(word), !looksLikeAbbreviation(fixed) else { return .leave }
-    if shortWordExceptions[source]?.contains(word.lowercased()) == true { return .leave }
-    if shortWordExceptions[target]?.contains(fixed.lowercased()) == true { return .fix(fixed, to) }
-    return .leave
+    guard !looksLikeAbbreviation(word), !looksLikeAbbreviation(fixed) else { return (.leave, "похоже на аббревиатуру") }
+    if shortWordExceptions[source]?.contains(word.lowercased()) == true { return (.leave, "короткое слово языка набора из списка") }
+    if shortWordExceptions[target]?.contains(fixed.lowercased()) == true { return (.fix(fixed, to), nil) }
+    return (.leave, "короткого слова нет в списках")
 }
 
 /// Решает, надо ли чинить слово, и если да — возвращает исправленный вариант и целевую раскладку.
 ///
 /// `allowLookup: false` — режим колбэка тапа: отвечаем только тем, что уже в кеше словаря,
 /// а на промахе честно говорим `.unknown`, чтобы спросили снаружи.
+/// Приговор с объяснением отказа — для журнала решений. `reason == nil` у отказа значит
+/// «неинтересно»: слово языка набора, чья перебивка — не слово. Это обычный набор.
+struct Explained {
+    let verdict: Verdict
+    let fixed: String?
+    let reason: String?
+}
+
 func evaluate(word: String, layouts: [Layout], allowLookup: Bool = true) -> Verdict {
+    evaluateExplained(word: word, layouts: layouts, allowLookup: allowLookup).verdict
+}
+
+func evaluateExplained(word: String, layouts: [Layout], allowLookup: Bool = true) -> Explained {
+    func leave(_ fixed: String?, _ reason: String?) -> Explained { Explained(verdict: .leave, fixed: fixed, reason: reason) }
+    func fix(_ fixed: String, _ to: Layout) -> Explained { Explained(verdict: .fix(fixed, to), fixed: fixed, reason: nil) }
+    func unknown(_ fixed: String) -> Explained { Explained(verdict: .unknown, fixed: fixed, reason: nil) }
+
     guard word.count >= Settings.shared.shortWordRule.minimumLength,
-          word.allSatisfy({ isWordCharacter($0, layouts: layouts) }) else { return .leave }
+          word.allSatisfy({ isWordCharacter($0, layouts: layouts) }) else { return leave(nil, nil) }
     // Слово, начатое апострофом, — это хвост сокращения, а голова («we», «you», «does») уже
     // стоит на экране и в буфер не попала. Судить по хвосту нельзя: «'ve» в кириллице читается
     // как «эму» — настоящее русское слово, — и «We've» на глазах превращается в «Weэму».
@@ -355,28 +371,37 @@ func evaluate(word: String, layouts: [Layout], allowLookup: Bool = true) -> Verd
     // («'aatrn» — «эффект», «'nj» — «это»). Защита — только когда дальше идёт хвост
     // сокращения; остальное судим как обычно.
     if word.first == "'" || word.first == "\u{2019}",
-       contractionTails.contains(String(word.dropFirst()).lowercased()) { return .leave }
+       contractionTails.contains(String(word.dropFirst()).lowercased()) {
+        return leave(nil, "хвост сокращения после апострофа")
+    }
     guard let (from, to) = guessDirection(word, layouts: layouts),
           let sourceLanguage = dictionaryLanguage(for: from),
           let targetLanguage = dictionaryLanguage(for: to),
-          sourceLanguage != targetLanguage else { return .leave }
+          sourceLanguage != targetLanguage else { return leave(nil, nil) }
 
     let fixed = convert(word, from: from, to: to)
 
     // Личный словарь перебивок: это слово человек уже дважды перебивал хоткеем сам
-    // («цр30» -> «wh30»). Словарь тут не судья, и спрашивать его незачем.
-    if ManualReplacements.shared.shouldConvert(word, language: sourceLanguage) { return .fix(fixed, to) }
+    // («цр30» -> «wh30»). Словарь тут не судья, и спрашивать его незачем. Если правило
+    // вписано рукой и его результат — не раскладочная перебивка, печатаем его как есть.
+    if let rule = ManualReplacements.shared.replacement(for: word, language: sourceLanguage) {
+        return fix(rule.lowercased() == fixed.lowercased() ? fixed : rule, to)
+    }
 
     // Один-два символа — свой мир, со словарём не разговариваем вовсе.
     if word.count < 3 {
-        return shortWordVerdict(word: word, fixed: fixed,
-                                source: sourceLanguage, target: targetLanguage, to: to)
+        let (verdict, reason) = shortWordVerdict(word: word, fixed: fixed,
+                                                 source: sourceLanguage, target: targetLanguage, to: to)
+        return Explained(verdict: verdict, fixed: fixed, reason: reason)
     }
 
-    // Слово нормально читается как есть — не лезем.
+    // Слово нормально читается как есть — не лезем. В журнал это попадает, только если и
+    // перебивка — слово: там автомат выбирал между двумя чтениями.
     switch knownWord(word, language: sourceLanguage, allowLookup: allowLookup) {
-    case .some(true): return .leave
-    case .none: return .unknown
+    case .some(true):
+        let ambiguous = knownWord(fixed, language: targetLanguage, allowLookup: allowLookup) == .some(true)
+        return leave(fixed, ambiguous ? "обе стороны — слова, оставил язык набора" : nil)
+    case .none: return unknown(fixed)
     case .some(false): break
     }
 
@@ -388,16 +413,16 @@ func evaluate(word: String, layouts: [Layout], allowLookup: Bool = true) -> Verd
     let core = String(word.drop(while: { !$0.isLetter }).reversed().drop(while: { !$0.isLetter }).reversed())
     if core != word, !core.isEmpty {
         switch knownWord(core, language: sourceLanguage, allowLookup: allowLookup) {
-        case .some(true): return .leave
-        case .none: return .unknown
+        case .some(true): return leave(fixed, "сердцевина «\(core)» — слово языка набора")
+        case .none: return unknown(fixed)
         case .some(false): break
         }
     }
 
     // Обычный случай: результат — настоящее слово другого языка.
     switch knownWord(fixed, language: targetLanguage, allowLookup: allowLookup) {
-    case .some(true): return .fix(fixed, to)
-    case .none: return .unknown
+    case .some(true): return fix(fixed, to)
+    case .none: return unknown(fixed)
     case .some(false): break
     }
 
@@ -407,19 +432,26 @@ func evaluate(word: String, layouts: [Layout], allowLookup: Bool = true) -> Verd
         // Ровно один случай, когда это ошибка: опечатка в языке набора. «recieve» — кривой
         // английский, а не русский текст, и уезжать в кириллицу он не должен.
         switch nearRealWord(word, language: sourceLanguage, allowLookup: allowLookup) {
-        case .some(true): return .leave
-        case .none: return .unknown
-        case .some(false): return .fix(fixed, to)
+        case .some(true): return leave(fixed, "похоже на опечатку в языке набора")
+        case .none: return unknown(fixed)
+        case .some(false): return fix(fixed, to)
         }
-    case .none: return .unknown
+    case .none: return unknown(fixed)
     case .some(false): break
     }
 
     // Особый случай: почта, домен, ссылка. Словарём их не проверить, зато структура
     // однозначна — случайный русский текст в валидный адрес не превращается.
-    if looksLikeAddress(fixed), !looksLikeAddress(word) { return .fix(fixed, to) }
+    if looksLikeAddress(fixed), !looksLikeAddress(word) { return fix(fixed, to) }
 
-    return .leave
+    return leave(fixed, "перебивка — не словарное слово")
+}
+
+/// Отказ в журнал решений — если у него есть причина, достойная записи.
+func noteRefusal(_ word: String, _ explained: Explained) {
+    guard let reason = explained.reason else { return }
+    let shown = explained.fixed.map { " (→ «\($0)»)" } ?? ""
+    DecisionLog.note("отказ «\(word)»\(shown): \(reason)")
 }
 
 /// Стирает набранное слово и печатает исправленное вместе с разделителем.
@@ -595,6 +627,7 @@ private func handleKeyDown(_ event: CGEvent) -> Bool {
     guard !word.isEmpty else { return false }
     guard !headUnknown else {
         trace("авто: «\(word)» — начало слова прошло мимо снятого тапа, не трогаю")
+        DecisionLog.note("пропуск «\(word)»: начало слова прошло мимо снятого тапа")
         return false
     }
     let layouts = activeLayouts(from: autoLayouts)
@@ -602,7 +635,8 @@ private func handleKeyDown(_ event: CGEvent) -> Bool {
     // applyFix перепишет запись на починенный вариант — хоткею нужно то, что на экране.
     lastCompleted = (word, character)
     // В колбэке спрашиваем только кеш: обращение к системному словарю здесь стоит тапа.
-    switch evaluate(word: word, layouts: layouts, allowLookup: false) {
+    let explained = evaluateExplained(word: word, layouts: layouts, allowLookup: false)
+    switch explained.verdict {
     case .fix(let fixed, let target):
         trace("авто: слово «\(word)» -> «\(fixed)»")
         // Из колбэка тапа выходим быстро: правку делаем следующим тиком главного цикла.
@@ -614,6 +648,7 @@ private func handleKeyDown(_ event: CGEvent) -> Bool {
         return true
     case .leave:
         trace("авто: слово «\(word)» — оставляю как есть")
+        noteRefusal(word, explained)
         return false
     case .unknown:
         // Слово словарю ещё не показывали. Спросим на главном потоке, а разделитель пропустим
@@ -645,9 +680,11 @@ private func handleReturn(code: CGKeyCode, flags: CGEventFlags) -> Bool {
     // курсор уже не там, — но сам Enter вернуть всё равно обязаны.
     let epoch = inputEpoch
 
-    switch evaluate(word: word, layouts: layouts, allowLookup: false) {
+    let explained = evaluateExplained(word: word, layouts: layouts, allowLookup: false)
+    switch explained.verdict {
     case .leave:
         trace("Enter: слово «\(word)» — оставляю как есть")
+        noteRefusal(word, explained)
         return false
     case .fix(let fixed, let target):
         trace("Enter: слово «\(word)» -> «\(fixed)»")
@@ -662,14 +699,15 @@ private func handleReturn(code: CGKeyCode, flags: CGEventFlags) -> Bool {
         // случае — и когда починили, и когда чинить оказалось нечего. Проглотить его
         // насовсем значит съесть отправку сообщения.
         dictionaryQueue.async {
-            let verdict = evaluate(word: word, layouts: layouts)
+            let explained = evaluateExplained(word: word, layouts: layouts)
             DispatchQueue.main.async {
-                if inputEpoch == epoch, case .fix(let fixed, let target) = verdict {
+                if inputEpoch == epoch, case .fix(let fixed, let target) = explained.verdict {
                     trace("Enter (вдогонку): слово «\(word)» -> «\(fixed)»")
                     applyFix(word: word, separator: nil, fixed: fixed, to: target,
                              alreadyOnScreen: true, followUpKey: (code, flags))
                 } else {
                     trace("Enter (вдогонку): слово «\(word)» — оставляю как есть")
+                    if case .leave = explained.verdict { noteRefusal(word, explained) }
                     postMarked(code, flags: flags)
                 }
             }
@@ -681,8 +719,10 @@ private func handleReturn(code: CGKeyCode, flags: CGEventFlags) -> Bool {
 /// Догоняющая проверка: слово уже на экране вместе с разделителем, спрашиваем словарь спокойно.
 private func evaluateOffTap(word: String, separator: Character, layouts: [Layout], epoch: Int) {
     dictionaryQueue.async {
-        guard case .fix(let fixed, let target) = evaluate(word: word, layouts: layouts) else {
+        let explained = evaluateExplained(word: word, layouts: layouts)
+        guard case .fix(let fixed, let target) = explained.verdict else {
             trace("авто (вдогонку): слово «\(word)» — оставляю как есть")
+            noteRefusal(word, explained)
             return
         }
         DispatchQueue.main.async {
@@ -719,6 +759,7 @@ private let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         // нас, в буфере лежит огрызок слова, и проверять его — значит гадать. Начинаем со
         // следующего слова.
         trace("система отключила тап по таймауту — включаю обратно, буфер сброшен")
+        DecisionLog.note("система сняла перехват по таймауту — включён обратно, слово сброшено")
         invalidateWord()
         wordHeadUnknown = true   // слово уже началось без нас; дождёмся следующего
         if let tap = activeTap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -729,6 +770,7 @@ private let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         // перебивать, обнулял слежение и глушил починку следующего слова — порочный круг,
         // в котором хоткей «не работает» раз за разом. Просто включаем тап обратно.
         trace("система отключила тап (user input) — включаю обратно, буфер цел")
+        DecisionLog.note("система сняла перехват (user input) — включён обратно")
         if let tap = activeTap { CGEvent.tapEnable(tap: tap, enable: true) }
     default:
         break
