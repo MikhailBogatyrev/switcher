@@ -363,6 +363,10 @@ func evaluate(word: String, layouts: [Layout], allowLookup: Bool = true) -> Verd
 
     let fixed = convert(word, from: from, to: to)
 
+    // Личный словарь перебивок: это слово человек уже дважды перебивал хоткеем сам
+    // («цр30» -> «wh30»). Словарь тут не судья, и спрашивать его незачем.
+    if ManualReplacements.shared.shouldConvert(word, language: sourceLanguage) { return .fix(fixed, to) }
+
     // Один-два символа — свой мир, со словарём не разговариваем вовсе.
     if word.count < 3 {
         return shortWordVerdict(word: word, fixed: fixed,

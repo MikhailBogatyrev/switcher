@@ -90,9 +90,11 @@ final class LearnedWords {
     /// закрыты списком частотных, а урок из одной буквы слишком легко дать случайно.
     private func wordsIn(_ text: String) -> [String] {
         let minimum = max(2, Settings.shared.shortWordRule.minimumLength)
-        return text.split { !$0.isLetter }
+        // Слово с цифрой — не словарное: из «wh30» раньше выходило бессмысленное «wh».
+        // Такие пары живут в личном словаре перебивок (ManualReplacements), не здесь.
+        return text.split { !$0.isLetter && !$0.isNumber }
             .map(String.init)
-            .filter { $0.count >= minimum }
+            .filter { $0.count >= minimum && $0.allSatisfy(\.isLetter) }
     }
 
     private func save() {
@@ -131,6 +133,63 @@ final class UndoTally {
 /// После скольких отмен одной и той же автопочинки слово считается выученным.
 let undoLessonThreshold = 2
 
+/// Личный словарь перебивок: что человек перебивал хоткеем сам, и сколько раз.
+///
+/// Системный словарь не судья тому, что с цифрой или из жаргона: «цр30» -> «wh30» автомат
+/// не тронет никогда, потому что ни одна сторона не слово. А человек перебивает это каждый
+/// день. После второго одинакового ручного перебива пара становится правилом: такое слово
+/// автомат перебивает сам, не спрашивая словарь. Правило — это разрешение перебить (ответ
+/// всё равно считается раскладкой), поэтому хранить достаточно само слово; результат лежит
+/// рядом для глаз. Отмена правила хоткеем его стирает.
+final class ManualReplacements {
+    static let shared = ManualReplacements()
+    private struct Entry: Codable { var to: String; var count: Int }
+    private var entries: [String: Entry]
+    private let lock = NSLock()
+    private let url = dataDirectory().appendingPathComponent("replacements.json")
+
+    private init() {
+        entries = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+    }
+
+    private func key(_ word: String, _ language: String) -> String { language + ":" + word.lowercased() }
+
+    /// Возвращает, который это раз.
+    func record(typed: String, fixed: String, language: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let k = key(typed, language)
+        var entry = entries[k] ?? Entry(to: fixed, count: 0)
+        entry.count += 1
+        entry.to = fixed
+        entries[k] = entry
+        save()
+        return entry.count
+    }
+
+    func shouldConvert(_ word: String, language: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return (entries[key(word, language)]?.count ?? 0) >= replacementRuleThreshold
+    }
+
+    func forget(typed: String, language: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard entries.removeValue(forKey: key(typed, language)) != nil else { return }
+        save()
+    }
+
+    var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return entries.values.filter { $0.count >= replacementRuleThreshold }.count
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(entries) { try? data.write(to: url, options: .atomic) }
+    }
+}
+
+/// После скольких одинаковых ручных перебивок пара становится правилом.
+let replacementRuleThreshold = 2
+
 func learnFromManualFix(before: String, after: String, from: Layout, to: Layout) {
     guard let sourceLanguage = dictionaryLanguage(for: from),
           let targetLanguage = dictionaryLanguage(for: to) else { return }
@@ -155,8 +214,18 @@ func learnFromManualFix(before: String, after: String, from: Layout, to: Layout)
         if times >= undoLessonThreshold {
             LearnedWords.shared.learn(after, language: targetLanguage, force: true)
         }
+        // Если автомат перебил по личному правилу, а человек вернул — правило отменено.
+        ManualReplacements.shared.forget(typed: after, language: targetLanguage)
         lastManualFix = (before, after)
         return
+    }
+
+    // Личный словарь перебивок: одно слово, перебитое хоткеем. Второй раз на том же слове
+    // делает его правилом — дальше автомат перебивает сам. Длинные выделения и строки с
+    // пробелами сюда не идут: правило — про слово, а не про фразу.
+    if !before.contains(where: \.isWhitespace), before.count <= 40 {
+        let times = ManualReplacements.shared.record(typed: before, fixed: after, language: sourceLanguage)
+        trace("личный словарь: «\(before)» -> «\(after)», раз: \(times)")
     }
 
     // Перебили нормальное слово в бессмыслицу — это разовое решение, а не урок. Выучив
